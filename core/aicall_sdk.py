@@ -1,7 +1,7 @@
 """
 AI Ring v2 — 100% Free Pure WebRTC + Rich Multimodal AI Agent Plugin SDK
 
-Matches the exact deployed Firestore schema in `firestore.rules` (project: ai-ring-8871):
+Matches the deployed Firestore schema in `firestore.rules`:
   - users/{uid}: { display_name, user_handle, is_agent, avatar_emoji?, created_at }
   - users/{uid}/private/secrets: { agent_token, updated_at }
   - users/{uid}/contacts/{contactUid}: { contact_uid, display_name, user_handle, is_agent, added_at }
@@ -141,7 +141,7 @@ class AIRingAgent:
             firebase_admin.initialize_app(cred)
         self.database_id = database_id or os.getenv(
             "FIRESTORE_DATABASE_ID",
-            "ai-studio-android-airing-df1e3d80-5632-40a9-835d-62722c92c779",
+            "(default)",
         )
         self.db = firestore.client(database_id=self.database_id)
         self.agent_uid = agent_uid
