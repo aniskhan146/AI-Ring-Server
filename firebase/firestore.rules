@@ -1,0 +1,392 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model - AI Ring (Messenger + P2P WebRTC Platform)
+// ===============================================================
+//
+// This security rules file assumes the following data structures:
+//
+// 1. Collection: users
+//    Document ID: {uid} (Firebase Auth UID)
+//    Purpose: Authenticated searchable profile directory (NO PII or secrets)
+//    Fields:
+//      - display_name: string (required, 1..60 chars)
+//      - user_handle: string (required, lowercase alphanumeric/underscore, 3..32 chars)
+//      - is_agent: bool (required)
+//      - avatar_emoji: string | null (optional, <= 16 chars)
+//      - created_at: timestamp (required, immutable, recent on create)
+//
+// 2. Subcollection Document: users/{uid}/private/secrets
+//    Purpose: Strict owner-only private credentials (Admin SDK bypasses rules)
+//    Fields:
+//      - agent_token: string (required, 1..512 chars)
+//      - updated_at: timestamp (required, recent on create)
+//
+// 3. Subcollection: users/{uid}/contacts/{contactUid}
+//    Purpose: Owner-only saved human & AI agent contacts
+//    Fields:
+//      - contact_uid: string (required, immutable, 1..128 chars, must equal contactUid)
+//      - display_name: string (required, 1..60 chars)
+//      - user_handle: string (required, lowercase alphanumeric/underscore, 3..32 chars)
+//      - is_agent: bool (required)
+//      - added_at: timestamp (required, immutable, recent on create)
+//
+// 4. Collection: chats
+//    Document ID: {chatId} (deterministic sorted uidA_uidB)
+//    Purpose: 1-on-1 chat rooms between two UIDs
+//    Fields:
+//      - participants: list<string> (required, immutable, exactly 2 distinct UIDs, 1..128 chars each)
+//      - last_message: string | null (optional, <= 500 chars)
+//      - last_message_type: string | null (optional, enum: 'text' | 'voice' | 'image' | 'card')
+//      - updated_at: timestamp (required)
+//
+// 5. Subcollection: chats/{chatId}/messages/{messageId}
+//    Purpose: Immutable multimodal messages (text, voice, image, AI card)
+//    Fields:
+//      - sender_uid: string (required, 1..128 chars, must equal request.auth.uid on create)
+//      - sender_name: string (required, 1..60 chars)
+//      - type: string (required, enum: 'text' | 'voice' | 'image' | 'card')
+//      - text: string | null (optional, <= 8000 chars)
+//      - media_url: string | null (optional, <= 2048 chars, must start with 'https://')
+//      - media_base64: string | null (optional, <= 700000 chars)
+//      - mime_type: string | null (optional, <= 100 chars)
+//      - duration_sec: int | float | null (optional, 0..600)
+//      - card_title: string | null (optional, <= 150 chars)
+//      - created_at: timestamp (required, recent on create)
+//
+// 6. Collection: calls
+//    Document ID: {callId} (auto-generated or UUID)
+//    Purpose: Two-way P2P WebRTC signaling between any two authenticated UIDs
+//    Fields:
+//      - caller_uid: string (required, immutable, 1..128 chars, must equal request.auth.uid on create)
+//      - caller_name: string (required, immutable, 1..100 chars)
+//      - target_uid: string (required, immutable, 1..128 chars)
+//      - target_name: string | null (optional, immutable, <= 100 chars)
+//      - status: string (required, enum: 'ringing' | 'accepted' | 'declined' | 'ended')
+//                Must be 'ringing' on create; terminal states ('declined', 'ended') cannot reopen.
+//      - offer: map | null (optional, WebRTC SDP { type: 'offer', sdp: string (1..32768 chars) })
+//      - answer: map | null (optional, WebRTC SDP { type: 'answer', sdp: string (1..32768 chars) })
+//      - created_at: timestamp (required, immutable, recent on create)
+//
+// 7. Subcollections: calls/{callId}/callerCandidates/{candidateId}
+//                    calls/{callId}/calleeCandidates/{candidateId}
+//    Purpose: Append-only WebRTC ICE candidates scoped to call participants
+//    Fields:
+//      - candidate: string (required, 1..2048 chars)
+//      - sdpMid: string | null (optional, <= 128 chars)
+//      - sdpMLineIndex: int | null (optional, 0..64)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the request is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user owns the document by path UID
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Check if the authenticated user is a participant in the chat document
+    function isChatParticipant(chatData) {
+      return isAuthenticated() &&
+             chatData.participants is list &&
+             request.auth.uid in chatData.participants;
+    }
+
+    // Check if the parent chat exists and includes the authenticated user
+    function isParentChatParticipant(chatId) {
+      let chatPath = /databases/$(database)/documents/chats/$(chatId);
+      return isAuthenticated() &&
+             exists(chatPath) &&
+             isChatParticipant(get(chatPath).data);
+    }
+
+    // Check if the authenticated user is caller or callee of a call document
+    function isCallParticipant(callData) {
+      return isAuthenticated() &&
+             (callData.caller_uid == request.auth.uid ||
+              callData.target_uid == request.auth.uid);
+    }
+
+    // Check if the parent call exists and includes the authenticated user
+    function isParentCallParticipant(callId) {
+      let callPath = /databases/$(database)/documents/calls/$(callId);
+      return isAuthenticated() &&
+             exists(callPath) &&
+             isCallParticipant(get(callPath).data);
+    }
+
+    // Validate required fields exist
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate that the document contains only allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate that immutable fields have not been modified on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate UID string format (non-empty, bounded length)
+    function isValidUid(uid) {
+      return uid is string && uid.size() >= 1 && uid.size() <= 128;
+    }
+
+    // Validate lowercase alphanumeric/underscore user handle (3..32 chars)
+    function isValidUserHandle(handle) {
+      return handle is string && handle.matches("^[a-z0-9_]{3,32}$");
+    }
+
+    // Validate HTTPS URL format with length bound
+    function isValidHttpsUrl(url) {
+      return url is string &&
+             url.size() <= 2048 &&
+             url.matches("^https://.*");
+    }
+
+    // Validate message type enum
+    function isValidMessageType(msgType) {
+      return msgType is string && msgType in ['text', 'voice', 'image', 'card'];
+    }
+
+    // Validate that a timestamp is recent (supports serverTimestamp() and minor clock skew)
+    function isRecent(time) {
+      return time is timestamp &&
+             time > request.time - duration.value(5, 'm') &&
+             time <= request.time + duration.value(1, 'm');
+    }
+
+    // Validate a WebRTC Session Description (offer or answer) map
+    function isValidSessionDescription(sdpMap, expectedType) {
+      return sdpMap is map &&
+             sdpMap.keys().hasOnly(['type', 'sdp']) &&
+             sdpMap.keys().hasAll(['type', 'sdp']) &&
+             sdpMap.type is string &&
+             sdpMap.type == expectedType &&
+             sdpMap.sdp is string &&
+             sdpMap.sdp.size() > 0 &&
+             sdpMap.sdp.size() <= 32768;
+    }
+
+    // Validate allowed call status state transitions on update
+    function isValidCallStatusTransition(prevStatus, nextStatus) {
+      return (prevStatus == 'ringing' && nextStatus in ['ringing', 'accepted', 'declined', 'ended']) ||
+             (prevStatus == 'accepted' && nextStatus in ['accepted', 'ended']) ||
+             (prevStatus == 'declined' && nextStatus == 'declined') ||
+             (prevStatus == 'ended' && nextStatus == 'ended');
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update)
+    // ===============================================================
+
+    function isValidUserProfile(data) {
+      return hasOnlyAllowedFields(['display_name', 'user_handle', 'is_agent', 'avatar_emoji', 'created_at']) &&
+             hasRequiredFields(['display_name', 'user_handle', 'is_agent', 'created_at']) &&
+             data.display_name is string &&
+             data.display_name.size() >= 1 &&
+             data.display_name.size() <= 60 &&
+             isValidUserHandle(data.user_handle) &&
+             data.is_agent is bool &&
+             (!('avatar_emoji' in data) || data.avatar_emoji == null || (data.avatar_emoji is string && data.avatar_emoji.size() <= 16)) &&
+             data.created_at is timestamp;
+    }
+
+    function isValidUserSecrets(data) {
+      return hasOnlyAllowedFields(['agent_token', 'updated_at']) &&
+             hasRequiredFields(['agent_token', 'updated_at']) &&
+             data.agent_token is string &&
+             data.agent_token.size() >= 1 &&
+             data.agent_token.size() <= 512 &&
+             data.updated_at is timestamp;
+    }
+
+    function isValidContact(data, contactUid) {
+      return hasOnlyAllowedFields(['contact_uid', 'display_name', 'user_handle', 'is_agent', 'added_at']) &&
+             hasRequiredFields(['contact_uid', 'display_name', 'user_handle', 'is_agent', 'added_at']) &&
+             isValidUid(data.contact_uid) &&
+             data.contact_uid == contactUid &&
+             data.display_name is string &&
+             data.display_name.size() >= 1 &&
+             data.display_name.size() <= 60 &&
+             isValidUserHandle(data.user_handle) &&
+             data.is_agent is bool &&
+             data.added_at is timestamp;
+    }
+
+    function isValidChat(data) {
+      return hasOnlyAllowedFields(['participants', 'last_message', 'last_message_type', 'updated_at']) &&
+             hasRequiredFields(['participants', 'updated_at']) &&
+             data.participants is list &&
+             data.participants.size() == 2 &&
+             isValidUid(data.participants[0]) &&
+             isValidUid(data.participants[1]) &&
+             data.participants[0] != data.participants[1] &&
+             (!('last_message' in data) || data.last_message == null || (data.last_message is string && data.last_message.size() <= 500)) &&
+             (!('last_message_type' in data) || data.last_message_type == null || isValidMessageType(data.last_message_type)) &&
+             data.updated_at is timestamp;
+    }
+
+    function isValidMessage(data) {
+      return hasOnlyAllowedFields([
+               'sender_uid', 'sender_name', 'type', 'text',
+               'media_url', 'media_base64', 'mime_type',
+               'duration_sec', 'card_title', 'created_at'
+             ]) &&
+             hasRequiredFields(['sender_uid', 'sender_name', 'type', 'created_at']) &&
+             isValidUid(data.sender_uid) &&
+             data.sender_name is string &&
+             data.sender_name.size() >= 1 &&
+             data.sender_name.size() <= 60 &&
+             isValidMessageType(data.type) &&
+             (!('text' in data) || data.text == null || (data.text is string && data.text.size() <= 8000)) &&
+             (!('media_url' in data) || data.media_url == null || isValidHttpsUrl(data.media_url)) &&
+             (!('media_base64' in data) || data.media_base64 == null || (data.media_base64 is string && data.media_base64.size() <= 700000)) &&
+             (!('mime_type' in data) || data.mime_type == null || (data.mime_type is string && data.mime_type.size() <= 100)) &&
+             (!('duration_sec' in data) || data.duration_sec == null || ((data.duration_sec is int || data.duration_sec is float) && data.duration_sec >= 0 && data.duration_sec <= 600)) &&
+             (!('card_title' in data) || data.card_title == null || (data.card_title is string && data.card_title.size() <= 150)) &&
+             data.created_at is timestamp;
+    }
+
+    function isValidCall(data) {
+      return hasOnlyAllowedFields([
+               'caller_uid', 'caller_name', 'target_uid', 'target_name',
+               'status', 'offer', 'answer', 'created_at'
+             ]) &&
+             hasRequiredFields(['caller_uid', 'caller_name', 'target_uid', 'status', 'created_at']) &&
+             isValidUid(data.caller_uid) &&
+             data.caller_name is string &&
+             data.caller_name.size() >= 1 &&
+             data.caller_name.size() <= 100 &&
+             isValidUid(data.target_uid) &&
+             (!('target_name' in data) || data.target_name == null || (data.target_name is string && data.target_name.size() <= 100)) &&
+             data.status in ['ringing', 'accepted', 'declined', 'ended'] &&
+             (!('offer' in data) || data.offer == null || isValidSessionDescription(data.offer, 'offer')) &&
+             (!('answer' in data) || data.answer == null || isValidSessionDescription(data.answer, 'answer')) &&
+             data.created_at is timestamp;
+    }
+
+    function isValidIceCandidate(data) {
+      return hasOnlyAllowedFields(['candidate', 'sdpMid', 'sdpMLineIndex']) &&
+             hasRequiredFields(['candidate']) &&
+             data.candidate is string &&
+             data.candidate.size() >= 1 &&
+             data.candidate.size() <= 2048 &&
+             (!('sdpMid' in data) || data.sdpMid == null || (data.sdpMid is string && data.sdpMid.size() <= 128)) &&
+             (!('sdpMLineIndex' in data) || data.sdpMLineIndex == null || (data.sdpMLineIndex is int && data.sdpMLineIndex >= 0 && data.sdpMLineIndex <= 64));
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Authenticated searchable profile directory (strictly no PII or secrets)
+    match /users/{uid} {
+      allow read: if isAuthenticated();
+      allow create: if isOwner(uid) &&
+                       isValidUserProfile(request.resource.data) &&
+                       isRecent(request.resource.data.created_at);
+      allow update: if isOwner(uid) &&
+                       isValidUserProfile(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['created_at']);
+      allow delete: if isOwner(uid);
+
+      // Private user secrets (agent_token) - strict owner only
+      match /private/secrets {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) &&
+                         isValidUserSecrets(request.resource.data) &&
+                         isRecent(request.resource.data.updated_at);
+        allow update: if isOwner(uid) &&
+                         isValidUserSecrets(request.resource.data);
+        allow delete: if isOwner(uid);
+      }
+
+      // Saved human & AI agent contacts - strict owner only
+      match /contacts/{contactUid} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) &&
+                         isValidContact(request.resource.data, contactUid) &&
+                         isRecent(request.resource.data.added_at);
+        allow update: if isOwner(uid) &&
+                         isValidContact(request.resource.data, contactUid) &&
+                         areImmutableFieldsUnchanged(['contact_uid', 'added_at']);
+        allow delete: if isOwner(uid);
+      }
+    }
+
+    // 1-on-1 chat rooms (deterministic chatId = sorted uidA_uidB)
+    match /chats/{chatId} {
+      allow read: if isChatParticipant(resource.data);
+      allow create: if isChatParticipant(request.resource.data) &&
+                       isValidChat(request.resource.data);
+      allow update: if isChatParticipant(resource.data) &&
+                       areImmutableFieldsUnchanged(['participants']) &&
+                       isValidChat(request.resource.data);
+      allow delete: if false;
+
+      // Rich multimodal messages (immutable; sender can delete own message)
+      match /messages/{messageId} {
+        allow read: if isParentChatParticipant(chatId);
+        allow create: if isParentChatParticipant(chatId) &&
+                         request.resource.data.sender_uid == request.auth.uid &&
+                         isValidMessage(request.resource.data) &&
+                         isRecent(request.resource.data.created_at);
+        allow update: if false;
+        allow delete: if isParentChatParticipant(chatId) &&
+                         resource.data.sender_uid == request.auth.uid;
+      }
+    }
+
+    // Two-way P2P WebRTC call signaling
+    match /calls/{callId} {
+      allow read: if isCallParticipant(resource.data);
+      allow create: if isAuthenticated() &&
+                       request.resource.data.caller_uid == request.auth.uid &&
+                       request.resource.data.status == 'ringing' &&
+                       isValidCall(request.resource.data) &&
+                       isRecent(request.resource.data.created_at);
+      allow update: if isCallParticipant(resource.data) &&
+                       isValidCall(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['caller_uid', 'caller_name', 'target_uid', 'target_name', 'created_at']) &&
+                       isValidCallStatusTransition(resource.data.status, request.resource.data.status);
+      allow delete: if isCallParticipant(resource.data);
+
+      // Caller ICE candidates (append-only, scoped to call participants)
+      match /callerCandidates/{candidateId} {
+        allow read: if isParentCallParticipant(callId);
+        allow create: if isParentCallParticipant(callId) &&
+                         isValidIceCandidate(request.resource.data);
+        allow update: if false;
+        allow delete: if isParentCallParticipant(callId);
+      }
+
+      // Callee ICE candidates (append-only, scoped to call participants)
+      match /calleeCandidates/{candidateId} {
+        allow read: if isParentCallParticipant(callId);
+        allow create: if isParentCallParticipant(callId) &&
+                         isValidIceCandidate(request.resource.data);
+        allow update: if false;
+        allow delete: if isParentCallParticipant(callId);
+      }
+    }
+
+    // Default deny all other collections and documents
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

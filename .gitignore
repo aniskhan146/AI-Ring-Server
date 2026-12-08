@@ -1,0 +1,27 @@
+# Secrets & Credentials (NEVER commit)
+.env
+.env.*
+!.env.example
+serviceAccountKey.json
+*service-account*.json
+*firebase-adminsdk*.json
+google-services.json
+GoogleService-Info.plist
+.firebaserc
+*.key
+*.pem
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# Node / OS
+node_modules/
+.DS_Store
+Thumbs.db
+*.log
